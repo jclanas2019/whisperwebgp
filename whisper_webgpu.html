@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <title>Whisper WebGPU streaming con micrófono</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+      padding: 20px;
+      max-width: 800px;
+      margin: 0 auto;
+      background: #111;
+      color: #eee;
+    }
+    button {
+      padding: 8px 16px;
+      margin-top: 8px;
+      margin-right: 8px;
+      cursor: pointer;
+    }
+    #status {
+      margin-top: 10px;
+      font-size: 0.95rem;
+      color: #ccc;
+      white-space: pre-line;
+    }
+    #result {
+      white-space: pre-wrap;
+      background: #222;
+      padding: 12px;
+      border-radius: 8px;
+      margin-top: 10px;
+      min-height: 50px;
+    }
+  </style>
+</head>
+<body>
+  <h1>Whisper WebGPU streaming (Transformers.js v3)</h1>
+  <p>
+    1. Pulsa <strong>Iniciar</strong> y acepta el permiso de micrófono.<br/>
+    2. Habla; el texto se irá actualizando cada pocos segundos.<br/>
+    3. Pulsa <strong>Detener</strong> para terminar.
+  </p>
+
+  <button id="start-btn">▶️ Iniciar</button>
+  <button id="stop-btn" disabled>⏹️ Detener</button>
+
+  <div id="status"></div>
+  <h2>Transcripción en vivo</h2>
+  <div id="result"></div>
+
+  <script type="module">
+    import { pipeline, env } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.1.1/+esm";
+
+    const startBtn = document.getElementById("start-btn");
+    const stopBtn = document.getElementById("stop-btn");
+    const statusEl = document.getElementById("status");
+    const resultEl = document.getElementById("result");
+
+    let mediaRecorder = null;
+    let allChunks = [];          // TODOS los chunks desde que empezaste
+    let asrPipeline = null;
+    let audioCtx = null;
+    let running = false;
+    let isTranscribing = false;  // para no solapar inferencias
+
+    function logStatus(msg) {
+      console.log(msg);
+      statusEl.textContent = msg;
+    }
+
+    async function getPipeline() {
+      if (asrPipeline) return asrPipeline;
+
+      env.allowLocalModels = false;
+
+      const hasWebGPU = typeof navigator !== "undefined" && "gpu" in navigator;
+      logStatus("Inicializando pipeline...\nWebGPU disponible: " + hasWebGPU);
+
+      asrPipeline = await pipeline(
+        "automatic-speech-recognition",
+        // puedes subir a "onnx-community/whisper-small" si quieres mejor calidad (más lento)
+        "onnx-community/whisper-tiny",
+        {
+          device: hasWebGPU ? "webgpu" : "wasm",
+          progress_callback: (data) => {
+            if (data.status === "initiate") {
+              logStatus("Descargando pesos del modelo...");
+            } else if (data.status === "download") {
+              logStatus(
+                `Descargando archivo ${data.file} (${(data.progress * 100).toFixed(1)}%)`
+              );
+            } else if (data.status === "done") {
+              logStatus("Modelo cargado. Puedes iniciar.");
+            }
+          },
+        }
+      );
+
+      logStatus("Pipeline listo. Puedes iniciar.");
+      return asrPipeline;
+    }
+
+    async function startStreaming() {
+      try {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          logStatus("Este navegador no soporta getUserMedia / MediaDevices.");
+          return;
+        }
+
+        await getPipeline(); // nos aseguramos de que el modelo está cargado
+
+        resultEl.textContent = "";
+        allChunks = [];
+        running = true;
+
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+
+        const options = {};
+        if (window.MediaRecorder && MediaRecorder.isTypeSupported("audio/webm;codecs=opus")) {
+          options.mimeType = "audio/webm;codecs=opus";
+        }
+
+        mediaRecorder = new MediaRecorder(stream, options);
+
+        mediaRecorder.ondataavailable = (event) => {
+          if (event.data.size > 0 && running) {
+            allChunks.push(event.data);
+            // cada vez que llega un nuevo chunk, intentamos transcribir
+            transcribeSoFar();
+          }
+        };
+
+        mediaRecorder.onstart = () => {
+          logStatus("Transmitiendo audio... habla.");
+          startBtn.disabled = true;
+          stopBtn.disabled = false;
+        };
+
+        mediaRecorder.onstop = () => {
+          logStatus("Transmisión detenida.");
+          startBtn.disabled = false;
+          stopBtn.disabled = true;
+          running = false;
+        };
+
+        // envía un chunk cada 2 segundos
+        mediaRecorder.start(2000);
+      } catch (err) {
+        console.error(err);
+        if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
+          logStatus(
+            "Debes permitir el uso del micrófono.\n" +
+            "Revisa el icono de candado al lado de la URL y marca 'Permitir micrófono'."
+          );
+        } else {
+          logStatus("Error al acceder al micrófono: " + err.message);
+        }
+      }
+    }
+
+    function stopStreaming() {
+      running = false;
+      if (mediaRecorder && mediaRecorder.state === "recording") {
+        mediaRecorder.stop();
+      }
+    }
+
+    async function transcribeSoFar() {
+      // si ya estamos transcribiendo, salimos: se llamará de nuevo cuando termine
+      if (isTranscribing) return;
+      if (!running || allChunks.length === 0) return;
+
+      isTranscribing = true;
+
+      try {
+        const pipe = await getPipeline();
+
+        if (!audioCtx) {
+          audioCtx = new (window.AudioContext || window.webkitAudioContext)({
+            sampleRate: 16000,
+          });
+        }
+
+        logStatus("Convirtiendo audio acumulado y transcribiendo...");
+
+        // 1. Un solo Blob con TODO lo grabado hasta ahora
+        const fullBlob = new Blob(allChunks, { type: "audio/webm;codecs=opus" });
+
+        // 2. Blob -> ArrayBuffer
+        const arrayBuffer = await fullBlob.arrayBuffer();
+
+        // 3. Decodificar WebM/Opus a PCM
+        const decoded = await audioCtx.decodeAudioData(arrayBuffer);
+
+        // 4. Canal 0 como Float32
+        const pcmData = decoded.getChannelData(0);
+
+        // 5. Transcribir
+        const output = await pipe(pcmData, {
+          language: "es",
+          task: "transcribe",
+          return_timestamps: false,
+        });
+
+        const text = (output.text || "").trim();
+        resultEl.textContent = text;
+
+        logStatus("Transcripción actualizada. Sigue hablando...");
+      } catch (e) {
+        console.error(e);
+        logStatus("Error en la transcripción: " + e.message);
+      } finally {
+        isTranscribing = false;
+      }
+    }
+
+    startBtn.addEventListener("click", () => {
+      startStreaming();
+    });
+
+    stopBtn.addEventListener("click", () => {
+      stopStreaming();
+    });
+
+    // precarga del modelo al cargar la página
+    getPipeline().catch((err) => {
+      console.error(err);
+      logStatus("Error inicializando el modelo: " + err.message);
+    });
+  </script>
+</body>
+</html>
